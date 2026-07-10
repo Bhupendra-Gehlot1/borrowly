@@ -1,0 +1,87 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Get a free hosted Postgres database in seconds: `npx create-db`
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model User {
+  id           String            @id @default(uuid())
+  email        String            @unique
+  passwordHash String
+  applications LoanApplication[]
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+}
+
+model Lender {
+  id        String   @id @default(uuid())
+  name      String   @unique
+  createdAt DateTime @default(now())
+  offers    Offer[]
+}
+
+model LoanApplication {
+  id              String                @id @default(uuid())
+  userID          String
+  amountRequested Decimal
+  status          LoanApplicationStatus @default(PENDING)
+  createdAt       DateTime              @default(now())
+  updatedAt       DateTime              @updatedAt
+  user            User                  @relation(fields: [userID], references: [id])
+  offers          Offer[]
+}
+
+enum LoanApplicationStatus {
+  PENDING
+  UNDER_REVIEW
+  OFFER_READY
+  OFFER_ACCEPTED
+  COMPLETED
+  REJECTED
+}
+
+model Offer {
+  id                String      @id @default(uuid())
+  loanApplicationId String
+  lenderId          String
+  interestRate      Decimal
+  amountOffered     Decimal
+  status            OfferStatus @default(PENDING)
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+
+  loanApplication LoanApplication @relation(fields: [loanApplicationId], references: [id], onDelete: Cascade)
+  lender          Lender          @relation(fields: [lenderId], references: [id])
+  payment         Payment?
+}
+
+enum OfferStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+}
+
+model Payment {
+  id             String        @id @default(uuid())
+  OfferId        String        @unique
+  status         PaymentStatus @default(PENDING)
+  idempotencyKey String        @unique
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  offer Offer @relation(fields: [OfferId], references: [id])
+}
+
+enum PaymentStatus {
+  SUCCESS
+  FAILED
+  PENDING
+}
