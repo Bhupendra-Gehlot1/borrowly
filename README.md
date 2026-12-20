@@ -1,4 +1,4 @@
-# Borrowly — loan marketplace
+# Borrowly - loan marketplace
 
 A loan marketplace simulation: a user applies once and receives competing offers from four fictional
 lenders. It is a focused project about the backend patterns that matter in real fintech systems — auth,
