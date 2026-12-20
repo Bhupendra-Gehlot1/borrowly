@@ -1,75 +1,40 @@
-# React + TypeScript + Vite
+# Borrowly — frontend
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+React 19 + TypeScript + Vite + Tailwind CSS v4 client for the Borrowly loan marketplace.
+Project overview, architecture and API: see the [root README](../../README.md).
 
-Currently, two official plugins are available:
+## Pages
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+| Route                 | Auth | Purpose                                                  |
+| --------------------- | ---- | -------------------------------------------------------- |
+| `/login`, `/register` | —    | Create an account or sign in                             |
+| `/apply`              | yes  | Submit a loan application                                |
+| `/applications/:id`   | yes  | Live status (polls every 2 s), offers, accept, pay       |
+| `/history`            | yes  | All of the user's applications                           |
 
-## React Compiler
+Unknown routes redirect to `/apply`; unauthenticated visits to protected routes redirect to `/login`.
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## Run
 
-## Expanding the ESLint configuration
+Requires Node 20.19+ or 22.12+ and the backend running (see the root README).
 
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
-
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
-
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
-
+```bash
+npm install
+echo "VITE_API_GATEWAY_HOST=http://localhost:3000" > .env.local
+npm run dev        # http://localhost:5173
 ```
 
-You can also install [eslint-plugin-react-x](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-dom) for React-specific lint rules:
+| Script            | Does                              |
+| ----------------- | --------------------------------- |
+| `npm run dev`     | Vite dev server                   |
+| `npm run build`   | `tsc -b`, then production build   |
+| `npm run lint`    | ESLint                            |
+| `npm run preview` | Serve the production build        |
 
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
+`VITE_API_GATEWAY_HOST` is the backend's base URL, inlined at build time.
 
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+## Auth in the browser
 
-```
+The access token lives only in memory (`src/utils/api.ts`), never in `localStorage`. On load, the app
+silently calls `POST /auth/refresh` (the `httpOnly` refresh cookie is sent automatically) to restore the
+session. A `401` triggers one refresh-and-retry before sending the user to `/login`.
