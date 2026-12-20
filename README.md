@@ -1,191 +1,228 @@
-# Borrowly — Loan Marketplace
+# Borrowly — loan marketplace
 
-A portfolio-quality, production-inspired loan marketplace where users apply once and receive competing offers from multiple fictional lenders. Built to demonstrate real backend architecture patterns — not just CRUD.
+A loan marketplace simulation: a user applies once and receives competing offers from four fictional
+lenders. It is a focused project about the backend patterns that matter in real fintech systems — auth,
+async jobs, webhooks, idempotency and transactions — not a complete lending platform.
 
-> Not a banking app. Not a complete lending platform. A focused simulation of a multi-lender loan marketplace, covering the parts of backend engineering that matter most in interviews: auth, async processing, webhooks, transactions, and idempotency.
+> Not a banking app. Credit decisions, offers and payments are all simulated.
 
----
-
-## Tech Stack
-
-| Layer          | Choice                          |
-|----------------|----------------------------------|
-| Frontend       | React + TypeScript + Vite + Tailwind CSS (v4) |
-| Backend        | Express + TypeScript            |
-| Database       | PostgreSQL                      |
-| ORM            | Prisma (driver-adapter, `@prisma/adapter-pg`) |
-| Cache / Queue store | Redis (Memurai on Windows) |
-| Job Queue      | BullMQ                          |
-| Validation     | Zod                             |
-| Auth           | JWT (access + rotating refresh tokens) |
-| Testing        | Jest + Supertest                |
-
-No Docker in local development — everything runs against locally installed Postgres and Redis.
+**Stack:** React 19 + TypeScript + Vite + Tailwind v4 · Express 5 + TypeScript · PostgreSQL + Prisma 7
+(`@prisma/adapter-pg`) · Redis · BullMQ · Zod · JWT · bcrypt.
 
 ---
 
-## Product Flow
+## Product flow
 
-1. User registers and logs in.
-2. User submits a loan application (`amountRequested`).
-3. Application is enqueued as a background job — API responds immediately.
-4. A worker simulates credit bureau processing (delay + approve/reject), then calls a **webhook** (simulating an external bureau's callback) to report the decision.
-5. On approval, offers are generated from 4 fictional lenders: **Swift Finance**, **Apex Capital**, **Nova Lending**, **Horizon Credit**.
-6. User accepts one offer — this atomically accepts that offer, rejects the others, updates the application, and creates a pending payment record, all in a single database transaction.
-7. A simulated payment gateway calls a **payment webhook** with an idempotency key to confirm payment success/failure.
-8. On success, the application is marked `COMPLETED`. Users can view their full loan history.
-
----
-
-## Architecture Decisions & Why
-
-These are the decisions worth being able to explain in an interview — they're the actual point of this project.
-
-**PostgreSQL over a document store**
-Loan applications, offers, and payments have strict relational integrity requirements (an offer must belong to a real application and a real lender) and need atomic multi-row transactions (accepting an offer touches 3 tables at once). A relational database with real transactions and foreign key constraints is the right tool — not a stylistic preference, but a requirement.
-
-**UUID primary keys, not auto-increment integers**
-Financial resource IDs are exposed directly in API URLs. Sequential integer IDs are enumerable/guessable (`/applications/4521` implies `/applications/4522` exists) — a real security concern in a financial product. UUIDs are non-guessable and expose no information about record volume or creation order.
-
-**`Decimal` for all money fields, never `Float`**
-Binary floating-point cannot exactly represent most base-10 decimals, and errors compound across repeated calculations. `Decimal` (Postgres `NUMERIC`) stores exact values with no rounding drift — non-negotiable for financial data.
-
-**Postgres enums for status fields**
-The database itself rejects invalid state values at the schema level, rather than relying on application code to never introduce a typo or bad value.
-
-**Two-token auth (short-lived access + rotating refresh)**
-JWTs are stateless and cannot be revoked early once issued. The access token is short-lived (15 min) to limit the blast radius of theft. The refresh token is stored server-side (Redis, keyed by a random session ID — never the raw token) so it *can* be revoked, and is rotated on every use: a stolen-and-reused refresh token is detectable and rejected, since the original session ID is deleted the moment it's used once.
-
-**Access token in memory, refresh token in an `httpOnly` cookie**
-The access token lives only in JS memory (never `localStorage`, which is readable by any injected script — an XSS risk). The refresh token is `httpOnly`, so client-side JS can never read it at all; the browser attaches it automatically only to `/auth/refresh` and `/auth/logout`.
-
-**BullMQ for credit bureau processing**
-Simulated credit checks are slow and shouldn't block the HTTP request/response cycle. The API enqueues a job and responds immediately; a separate worker process handles the slow work, can retry on failure, and scales independently of the API server.
-
-**Webhooks with signature verification and idempotency**
-Both the credit bureau and payment flows use webhooks (self-called in this project, since there's no real external service) to simulate how a real third-party integration reports results asynchronously. Every webhook:
-- Verifies a shared-secret header before processing anything.
-- Checks whether the resource has already moved past the expected state before acting — since real-world webhook senders (Stripe, etc.) guarantee *at-least-once* delivery, not exactly-once. Processing the same event twice must be a safe no-op.
-
-**Prisma `$transaction` for offer acceptance**
-Accepting an offer requires three writes (accept the chosen offer, reject the others, update the application status) plus creating the pending payment record — four operations that must all succeed together or not at all. Wrapped in a single `$transaction`, a failure at any point rolls back everything, preventing an inconsistent state (e.g. two offers marked accepted).
-
-**Growing the architecture organically**
-No `controllers/services/repositories` split was introduced until routes started needing it. Layers were added when they earned their place, not upfront — avoiding premature abstraction.
-
----
-
-## Project Structure
-
-```
-loan-marketplace/
-  apps/
-    backend/
-      src/
-        config/         # env validation (Zod)
-        controller/      # route handler logic
-        middleware/       # auth guard, etc.
-        queues/          # BullMQ queue definitions
-        workers/         # BullMQ worker processes
-        routes/          # Express routers
-        utils/           # prisma client, redis client, token helpers
-        generated/       # Prisma-generated client (gitignored)
-      prisma/
-        schema.prisma
-        migrations/
-    frontend/
-      src/
-        pages/           # Login, Register, Apply, Status, History
-        lib/ or utils/   # axios client, auth context
-  packages/
-    shared/
-  docs/
+```mermaid
+stateDiagram-v2
+  [*] --> PENDING: POST /applications
+  PENDING --> UNDER_REVIEW: worker picks up the job
+  UNDER_REVIEW --> REJECTED: bureau webhook (10%)
+  UNDER_REVIEW --> OFFER_READY: bureau webhook (90%), 4 offers created
+  OFFER_READY --> OFFER_ACCEPTED: user accepts one offer (transaction)
+  OFFER_ACCEPTED --> COMPLETED: payment webhook SUCCESS
 ```
 
+1. The user registers and logs in (email + password).
+2. The user submits a loan application (`amountRequested`). The API stores it and enqueues a job, then
+   responds immediately.
+3. A separate **worker** marks it `UNDER_REVIEW`, waits 5 seconds (simulated bureau), picks approve/reject
+   at random (90% approve) and reports the result by calling the API's own **credit-bureau webhook**.
+4. On approval the webhook creates one offer per lender (**Swift Finance, Apex Capital, Nova Lending,
+   Horizon Credit**) with a random 5–15% rate, and moves the application to `OFFER_READY`.
+5. The user accepts one offer. In **one database transaction** that offer is accepted, the others are
+   rejected, the application becomes `OFFER_ACCEPTED`, and a `PENDING` payment with an idempotency key is
+   created.
+6. The user triggers the simulated payment gateway, which calls the **payment webhook** (95% success).
+   On `SUCCESS` the application becomes `COMPLETED`.
+7. The history page lists all of the user's applications with their offers and payments.
+
+The status page polls the API every 2 seconds; the backend is the single source of truth, so a reload
+never loses state.
+
 ---
 
-## Getting Started
+## Architecture decisions
+
+**PostgreSQL, not a document store.** Applications, offers and payments have strict relational integrity
+and need atomic multi-row writes (accepting an offer touches three tables). Foreign keys and real
+transactions are a requirement here, not a preference.
+
+**UUID primary keys.** Resource IDs appear in URLs (`/applications/:id`). Sequential integers are
+enumerable; UUIDs leak neither guessability nor record volume.
+
+**`Decimal`, never `Float`, for money.** Binary floating point cannot represent most base-10 fractions
+exactly, and errors compound. Prisma `Decimal` maps to Postgres `NUMERIC`.
+
+**Postgres enums for statuses.** The database rejects invalid states at the schema level.
+
+**Two-token auth.** A 15-minute access token (JWT, `Authorization: Bearer`) and a 7-day refresh token
+(JWT carrying a random `sessionId`). The session ID is stored in Redis (`refresh:<sessionId>`), so a
+refresh token can be revoked server-side and is **rotated on every use**: the old session is deleted the
+moment it is used, so replaying it is rejected.
+
+**Access token in memory, refresh token in an `httpOnly` cookie.** The access token is never written to
+`localStorage` (readable by any injected script). The refresh token cookie is `httpOnly`, `sameSite=strict`
+and `secure` in production, so client-side JS can never read it.
+
+**BullMQ for slow work.** The simulated bureau check must not block a request. The API enqueues a job; a
+separate worker process runs it and can be restarted or scaled independently.
+
+**Webhooks with a shared secret and state checks.** Both the bureau and the payment flow report results by
+webhook (self-called, since there is no real third party). Each webhook:
+
+- rejects requests without the correct `x-webhook-secret` header, and
+- checks the resource is still in the expected state (`UNDER_REVIEW` for the bureau, `PENDING` for the
+  payment, which is looked up by its `idempotencyKey`) before acting, so a re-delivered event is a no-op.
+  Real senders such as Stripe guarantee at-least-once delivery, not exactly-once.
+
+**Prisma `$transaction` for offer acceptance.** Four writes succeed or fail together, so two offers can
+never end up `ACCEPTED`.
+
+**Layers added when they earned their place.** Routes → controllers → utilities; no repository layer yet.
+
+---
+
+## Project structure
+
+```
+apps/
+  backend/
+    prisma/                 schema.prisma + migrations
+    src/
+      config/               env validation (Zod)
+      constants/            user-facing messages, token TTLs, lender names
+      controller/           auth, application, accept-offer, payment
+      middleware/           requireAuth, logger, not-found
+      queues/               BullMQ queue (credit-bureau-processing)
+      workers/              BullMQ worker; worker.ts is its entry point
+      routes/               health, auth, applications, payments, webhooks
+      utils/                prisma client, redis client, token helpers
+      webhooks/             credit-bureau and payment webhook handlers
+      app.ts, server.ts     Express app and API entry point
+  frontend/
+    src/
+      pages/                Login, Register, Apply, ApplicationStatus, History
+      utils/                axios client (token refresh), auth context
+      config/env.ts         reads VITE_API_GATEWAY_HOST
+```
+
+---
+
+## Getting started
 
 ### Prerequisites
-- Node.js
-- PostgreSQL running locally, with a dedicated database created
-- Redis-compatible server running locally (Redis on Mac/Linux, Memurai on Windows)
 
-### Backend Setup
+- Node.js 20.19+ or 22.12+ (required by Vite 8)
+- PostgreSQL running locally, with an empty database
+- A Redis-compatible server (Redis on macOS/Linux, Memurai on Windows)
+
+Everything runs against local Postgres and Redis; no Docker is needed.
+
+### Backend
 
 ```bash
 cd apps/backend
 npm install
 ```
 
-Create `.env` with the following (all required, validated at startup via Zod):
+Create `apps/backend/.env`. All values are validated at startup with Zod:
 
-```
+```env
 PORT=3000
 NODE_ENV=development
 DATABASE_URL="postgresql://postgres:<password>@localhost:5432/loan_marketplace?schema=public"
 REDIS_URL="redis://localhost:6379"
-JWT_ACCESS_SECRET=<random 32+ char string>
-JWT_REFRESH_SECRET=<random 32+ char string, different from above>
+JWT_ACCESS_SECRET=<random 32+ characters>
+JWT_REFRESH_SECRET=<random 32+ characters, different from the access secret>
 CREDIT_BUREAU_WEBHOOK_SECRET=<random string>
 PAYMENT_WEBHOOK_SECRET=<random string>
 APP_BASE_URL=http://localhost:3000
 ```
 
-> Special characters in `DATABASE_URL` (e.g. `@` in a password) must be URL-encoded (`@` → `%40`).
+- URL-encode special characters in `DATABASE_URL` (`@` becomes `%40`).
+- Always set `REDIS_URL` explicitly.
+- `APP_BASE_URL` must be the API's own URL: the worker and the payment simulator call the webhooks there.
 
-Run migrations and generate the client:
+Run migrations and generate the Prisma client (`prisma.config.ts` loads the same env validation, so the
+`.env` above must be complete):
 
 ```bash
 npx prisma migrate dev
 npx prisma generate
 ```
 
-Run the API server and the worker **in separate terminals** — they are independent processes by design:
+Run the API and the worker **in separate terminals**. They are independent processes by design:
 
 ```bash
-npx tsx watch src/server.ts
-npx tsx watch src/worker.ts
+npm run dev       # API on http://localhost:3000
+npm run worker    # BullMQ worker
 ```
 
-### Frontend Setup
+### Frontend
 
 ```bash
 cd apps/frontend
 npm install
-npm run dev
+echo "VITE_API_GATEWAY_HOST=http://localhost:3000" > .env.local
+npm run dev       # http://localhost:5173
 ```
 
-Ensure the backend has CORS configured to allow the frontend's origin with credentials:
-```ts
-app.use(cors({ origin: "http://localhost:5173", credentials: true }));
-```
+The API allows the origin `http://localhost:5173` with credentials (set in `src/app.ts`).
+
+### Try it
+
+1. Open http://localhost:5173/register and create an account, then log in.
+2. Apply for a loan. The status page moves `PENDING` → `UNDER_REVIEW` → `OFFER_READY` (about 5 seconds).
+3. Accept an offer, then run the simulated payment. The application ends as `COMPLETED`.
 
 ---
 
-## API Overview
+## API
 
-| Method | Route | Auth | Description |
-|--------|-------|------|-------------|
-| POST | `/auth/register` | — | Create a new user |
-| POST | `/auth/login` | — | Log in, returns access token + sets refresh cookie |
-| POST | `/auth/refresh` | Refresh cookie | Rotates refresh token, returns new access token |
-| POST | `/auth/logout` | Refresh cookie | Revokes the current session |
-| POST | `/applications` | Access token | Submit a loan application |
-| GET | `/applications` | Access token | List the current user's applications (history) |
-| GET | `/applications/:id` | Access token | View a single application + its offers |
-| POST | `/applications/:id/offers/:offerId/accept` | Access token | Accept an offer (transactional) |
-| POST | `/payments/simulate` | Access token | Trigger the simulated payment gateway |
-| POST | `/webhooks/credit-bureau` | Shared secret | Internal — reports credit decision |
-| POST | `/webhooks/payment` | Shared secret | Internal — reports payment result |
+| Method | Route                                        | Auth            | Description                                       |
+| ------ | -------------------------------------------- | --------------- | ------------------------------------------------- |
+| GET    | `/`                                          | —               | Health check                                      |
+| POST   | `/auth/register`                             | —               | Create a user (`email`, `password` 8+ chars)      |
+| POST   | `/auth/login`                                | —               | Returns an access token and sets the refresh cookie |
+| POST   | `/auth/refresh`                              | Refresh cookie  | Rotates the refresh token, returns a new access token |
+| POST   | `/auth/logout`                               | Refresh cookie  | Revokes the session, clears the cookie            |
+| POST   | `/applications`                              | Access token    | Submit an application (`amountRequested`)         |
+| GET    | `/applications`                              | Access token    | The user's applications, newest first             |
+| GET    | `/applications/:id`                          | Access token    | One application with its offers and payments      |
+| POST   | `/applications/:id/offers/:offerId/accept`   | Access token    | Accept an offer (transactional)                   |
+| POST   | `/payments/simulate`                         | **None**        | Simulated gateway: sends `{ idempotencyKey }` to the payment webhook |
+| POST   | `/webhooks/credit-bureau`                    | Shared secret   | Internal: reports the credit decision             |
+| POST   | `/webhooks/payment`                          | Shared secret   | Internal: reports the payment result              |
 
 ---
 
-## What This Project Demonstrates
+## Known limitations
 
-- Relational schema design with proper normalization, constraints, and indexing decisions
+These are deliberate scope limits or open items, listed so the README stays honest:
+
+- **No automated tests yet.**
+- **`/payments/simulate` has no auth.** In a real system the gateway would be external; here, anyone who
+  knows a payment's idempotency key can trigger it.
+- **Webhooks use a shared-secret header, not an HMAC signature**, and the state check is read-then-write
+  rather than atomic.
+- **A failed payment is terminal.** The payment becomes `FAILED` but cannot be retried, and the
+  application stays `OFFER_ACCEPTED`.
+- **The refresh cookie has no `path`**, so the browser sends it to every API route, not only `/auth/*`.
+- **Refresh rotation rejects a replayed token but does not detect reuse** or revoke the whole session
+  family.
+- **Not deployable as-is:** the CORS origin is hard-coded to `http://localhost:5173`, the cookie is
+  `sameSite=strict` (a frontend and API on different sites would not receive it), and the backend has no
+  `build`/`start` scripts.
+- **Lenders are created on first approval** (upsert in the webhook); there is no seed script.
+
+---
+
+## What this demonstrates
+
+- Relational schema design with enums, `Decimal` money and non-guessable IDs
 - Two-token JWT authentication with rotation and server-side revocation
-- Async job processing decoupled from the request/response cycle
-- Webhook consumption with signature verification and idempotent event handling
-- Database transactions for multi-table atomic operations
-- A frontend that treats the backend as the single source of truth (no client-side state assumptions that break on reload)
+- Async job processing decoupled from the request cycle
+- Webhook consumption with secret verification and replay-safe handlers
+- Multi-table atomic operations with database transactions
+- A frontend that treats the backend as the source of truth
